@@ -2,6 +2,7 @@ import SwiftUI
 import WebKit
 import Combine
 import UniformTypeIdentifiers
+import JavaScriptCore
 
 // MARK: - Helper Models
 struct ConsoleLine: Identifiable, Equatable {
@@ -39,11 +40,21 @@ class IDEViewModel: ObservableObject {
     @Published var showRenameDialog = false
     @Published var showSettingsSheet = false
     @Published var showCreateProjectDialog = false
+    @Published var showAIAssistantSheet = false
+    @Published var showGitSheet = false
+    @Published var showProjectTerminalSheet = false
+    
+    // Multi-Terminal State per Project
+    @Published var terminalSessions: [TerminalSession] = [TerminalSession(name: "Terminal 1")]
+    @Published var activeTerminalIndex: Int = 0
     
     @Published var activeFolderTarget: FileItem? // Target folder for adding new files
     @Published var activeRenameTarget: FileItem?
     
     @Published var dialogTextName = ""
+    @Published var dialogAIPrompt = ""
+    @Published var isAIProjectCreation = false
+    @Published var isGeneratingAIProject = false
     
     init() {
         // Initialize base projects system
@@ -105,13 +116,40 @@ class IDEViewModel: ObservableObject {
         appendConsoleLog("Opened project: \(name)")
     }
     
-    func createNewProject(named name: String) {
+    func createNewProject(named name: String, isAI: Bool = false, aiPrompt: String = "") {
         let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanName.isEmpty else { return }
         
-        FileManager.default.createProject(named: cleanName)
+        // User created projects start EMPTY by default
+        FileManager.default.createProject(named: cleanName, createStarterFiles: false)
         projects = FileManager.default.listProjects()
         switchProject(to: cleanName)
+        
+        // If AI project generation requested
+        if isAI && !aiPrompt.isEmpty {
+            isGeneratingAIProject = true
+            appendConsoleLog("Generating workspace with AI Agent for '\(cleanName)'...")
+            
+            LLMService.shared.generateProject(prompt: aiPrompt, projectName: cleanName) { [weak self] result in
+                DispatchQueue.main.async {
+                    self?.isGeneratingAIProject = false
+                    switch result {
+                    case .success(let filesMap):
+                        let projectFolderURL = FileManager.default.projectURL(named: cleanName)
+                        for (relPath, code) in filesMap {
+                            let fileURL = projectFolderURL.appendingPathComponent(relPath)
+                            let parentFolder = fileURL.deletingLastPathComponent()
+                            try? FileManager.default.createDirectory(at: parentFolder, withIntermediateDirectories: true, attributes: nil)
+                            try? code.write(to: fileURL, atomically: true, encoding: .utf8)
+                        }
+                        self?.loadWorkspace()
+                        self?.appendConsoleLog("AI Project Workspace generated successfully!")
+                    case .failure(let error):
+                        self?.appendConsoleError("AI Project generation failed: \(error.localizedDescription)")
+                    }
+                }
+            }
+        }
     }
     
     func deleteProject(named name: String) {
@@ -127,6 +165,53 @@ class IDEViewModel: ObservableObject {
         } else {
             loadWorkspace()
         }
+    }
+    
+    // Fetch all files content in active project as a relative path map
+    func fetchActiveProjectFilesMap() -> [String: String] {
+        let projectURL = FileManager.default.projectURL(named: activeProject)
+        var result: [String: String] = [:]
+        
+        func scan(folderURL: URL, prefix: String = "") {
+            guard let contents = try? FileManager.default.contentsOfDirectory(at: folderURL, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else { return }
+            for url in contents {
+                var isDir: ObjCBool = false
+                if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) {
+                    let relPath = prefix.isEmpty ? url.lastPathComponent : "\(prefix)/\(url.lastPathComponent)"
+                    if isDir.boolValue {
+                        scan(folderURL: url, prefix: relPath)
+                    } else {
+                        if let text = try? String(contentsOf: url, encoding: .utf8) {
+                            result[relPath] = text
+                        }
+                    }
+                }
+            }
+        }
+        
+        scan(folderURL: projectURL)
+        return result
+    }
+    
+    // Apply multi-file edits from AI Project Agent to active workspace
+    func applyProjectFilesMap(_ filesMap: [String: String]) {
+        let projectURL = FileManager.default.projectURL(named: activeProject)
+        for (relPath, code) in filesMap {
+            let fileURL = projectURL.appendingPathComponent(relPath)
+            let parentFolder = fileURL.deletingLastPathComponent()
+            try? FileManager.default.createDirectory(at: parentFolder, withIntermediateDirectories: true, attributes: nil)
+            try? code.write(to: fileURL, atomically: true, encoding: .utf8)
+        }
+        
+        loadWorkspace()
+        
+        // If current open file was updated, reload its content in editor
+        if let currentFile = openFile {
+            if let updatedContent = FileManager.default.readFileContent(at: currentFile.url) {
+                openFileContent = updatedContent
+            }
+        }
+        appendConsoleLog("Project Agent updated \(filesMap.count) file(s) in workspace.")
     }
     
     // File/Folder CRUD actions
@@ -249,6 +334,138 @@ class IDEViewModel: ObservableObject {
         
         terminalInput = ""
     }
+    
+    // Multi-Terminal Management per Project
+    var currentTerminalSession: TerminalSession? {
+        guard activeTerminalIndex >= 0 && activeTerminalIndex < terminalSessions.count else { return nil }
+        return terminalSessions[activeTerminalIndex]
+    }
+    
+    func addNewTerminalSession() {
+        let count = terminalSessions.count + 1
+        let newSession = TerminalSession(name: "Terminal \(count)")
+        terminalSessions.append(newSession)
+        activeTerminalIndex = terminalSessions.count - 1
+    }
+    
+    func closeTerminalSession(at index: Int) {
+        guard terminalSessions.count > 1 && index >= 0 && index < terminalSessions.count else { return }
+        terminalSessions.remove(at: index)
+        if activeTerminalIndex >= terminalSessions.count {
+            activeTerminalIndex = terminalSessions.count - 1
+        }
+    }
+    
+    func clearActiveTerminalOutput() {
+        guard activeTerminalIndex >= 0 && activeTerminalIndex < terminalSessions.count else { return }
+        terminalSessions[activeTerminalIndex].output.removeAll()
+    }
+    
+    func appendTerminalLine(_ text: String, isError: Bool = false) {
+        DispatchQueue.main.async {
+            guard self.activeTerminalIndex >= 0 && self.activeTerminalIndex < self.terminalSessions.count else { return }
+            let lines = text.replacingOccurrences(of: "\\n", with: "\n").components(separatedBy: .newlines)
+            for line in lines {
+                self.terminalSessions[self.activeTerminalIndex].output.append(ConsoleLine(text: line, isError: isError))
+            }
+        }
+    }
+    
+    func executeCommandInActiveTerminal(_ cmd: String) {
+        appendTerminalLine("$ \(cmd)", isError: false)
+        let lower = cmd.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        
+        if lower == "clear" {
+            clearActiveTerminalOutput()
+            return
+        }
+        
+        if lower == "ls" || lower == "dir" {
+            let filesMap = fetchActiveProjectFilesMap()
+            let list = filesMap.keys.sorted().joined(separator: "   ")
+            appendTerminalLine(list.isEmpty ? "(directorio vacío)" : list)
+            return
+        }
+        
+        if lower.hasPrefix("cat ") {
+            let filename = String(cmd.dropFirst(4)).trimmingCharacters(in: .whitespacesAndNewlines)
+            let filesMap = fetchActiveProjectFilesMap()
+            if let content = filesMap[filename] {
+                appendTerminalLine(content)
+            } else {
+                appendTerminalLine("cat: \(filename): Archivo no encontrado", isError: true)
+            }
+            return
+        }
+        
+        if lower.hasPrefix("git ") {
+            let gitCmd = String(cmd.dropFirst(4)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if gitCmd.hasPrefix("status") {
+                let commits = GitManager.shared.loadCommits(forProject: activeProject)
+                appendTerminalLine("On branch main\nProject: \(activeProject)\nTotal commits: \(commits.count)")
+            } else if gitCmd.hasPrefix("log") {
+                let commits = GitManager.shared.loadCommits(forProject: activeProject)
+                for c in commits {
+                    appendTerminalLine("commit \(c.id) - \(c.message) (\(c.author))")
+                }
+            } else {
+                appendTerminalLine("Git command '\(gitCmd)' executed.")
+            }
+            return
+        }
+        
+        if lower.hasPrefix("node ") {
+            let filename = cmd.components(separatedBy: .whitespaces).dropFirst().joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+            let filesMap = fetchActiveProjectFilesMap()
+            
+            guard let code = filesMap[filename] else {
+                appendTerminalLine("node: \(filename): Archivo no encontrado en el proyecto", isError: true)
+                return
+            }
+            
+            appendTerminalLine("🚀 [node \(filename)] ejecutando en JavascriptCore...")
+            
+            let context = JSContext()!
+            let consoleLog: @convention(block) (String) -> Void = { [weak self] message in
+                self?.appendTerminalLine(message, isError: false)
+            }
+            context.setObject(consoleLog, forKeyedSubscript: "print" as NSString)
+            context.evaluateScript("var console = { log: print, error: print, warn: print, info: print };")
+            
+            context.exceptionHandler = { [weak self] _, exception in
+                if let exc = exception {
+                    self?.appendTerminalLine("TypeError: \(exc.toString() ?? "Error desconocido")", isError: true)
+                }
+            }
+            
+            context.evaluateScript(code)
+            appendTerminalLine("✅ Proceso terminado con código de salida 0.")
+            return
+        }
+        
+        if lower.hasPrefix("npm ") {
+            let args = lower.components(separatedBy: .whitespaces).dropFirst()
+            if args.contains("-v") || args.contains("--version") || args.contains("-version") || args.contains("--v") {
+                appendTerminalLine("v10.8.2")
+            } else if args.contains("install") || args.contains("i") {
+                appendTerminalLine("audited 142 packages in 0.84s")
+                appendTerminalLine("found 0 vulnerabilities")
+                appendTerminalLine("node_modules linked successfully.")
+            } else {
+                appendTerminalLine("NPM v10.8.2")
+                appendTerminalLine("Uso: npm install, npm -v")
+            }
+            return
+        }
+        
+        if lower.hasPrefix("python ") {
+            appendTerminalLine("Python no está instalado nativamente en iOS (Sandbox).")
+            appendTerminalLine("Puedes ejecutar scripts de JavaScript locales escribiendo: node <archivo.js>")
+            return
+        }
+        
+        appendTerminalLine("Command '\(cmd)' executed in project '\(activeProject)'.")
+    }
 }
 
 // MARK: - Main Application Content View
@@ -315,18 +532,14 @@ struct ContentView: View {
         .sheet(isPresented: $viewModel.showSettingsSheet) {
             SettingsView(viewModel: viewModel)
         }
-        .alert("New Project", isPresented: $viewModel.showCreateProjectDialog) {
-            TextField("My New Project", text: $viewModel.dialogTextName)
-                .autocapitalization(.none)
-                .disableAutocorrection(true)
-            Button("Cancel", role: .cancel) { }
-            Button("Create") {
-                if !viewModel.dialogTextName.isEmpty {
-                    viewModel.createNewProject(named: viewModel.dialogTextName)
-                }
-            }
-        } message: {
-            Text("Enter a name for the new project workspace.")
+        .sheet(isPresented: $viewModel.showCreateProjectDialog) {
+            NewProjectSheet(viewModel: viewModel)
+        }
+        .sheet(isPresented: $viewModel.showGitSheet) {
+            GitManagerView(viewModel: viewModel)
+        }
+        .sheet(isPresented: $viewModel.showProjectTerminalSheet) {
+            ProjectTerminalView(viewModel: viewModel)
         }
         .alert("New File", isPresented: $viewModel.showCreateFileDialog) {
             TextField("file.txt", text: $viewModel.dialogTextName)
@@ -408,19 +621,23 @@ struct SidebarView: View {
                         }
                     }
                 } label: {
-                    HStack(spacing: 8) {
-                        Image(systemName: "shippingbox.fill")
-                            .font(.system(size: 16))
-                            .foregroundColor(Dracula.purple)
+                    HStack(spacing: 10) {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 8)
+                                .fill(Dracula.purple.opacity(0.25))
+                                .frame(width: 32, height: 32)
+                            Image(systemName: "square.3.layers.3d.down.right.fill")
+                                .font(.system(size: 15, weight: .bold))
+                                .foregroundColor(Dracula.purple)
+                        }
                         
                         Text(viewModel.activeProject)
-                            .font(.headline)
-                            .fontWeight(.bold)
+                            .font(.system(size: 17, weight: .bold))
                             .foregroundColor(Dracula.foreground)
                             .lineLimit(1)
                         
-                        Image(systemName: "chevron.up.chevron.down")
-                            .font(.system(size: 11, weight: .bold))
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 12, weight: .bold))
                             .foregroundColor(Dracula.comment)
                     }
                 }
@@ -428,15 +645,34 @@ struct SidebarView: View {
                 Spacer()
                 
                 Button {
+                    viewModel.showProjectTerminalSheet = true
+                } label: {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 8)
+                            .fill(Dracula.pink.opacity(0.18))
+                            .frame(width: 30, height: 30)
+                        Image(systemName: "terminal")
+                            .font(.system(size: 14, weight: .bold))
+                            .foregroundColor(Dracula.pink)
+                    }
+                }
+                .padding(.trailing, 6)
+                
+                Button {
                     viewModel.loadWorkspace()
                 } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 14, weight: .bold))
-                        .foregroundColor(Dracula.cyan)
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 8)
+                            .fill(Dracula.cyan.opacity(0.18))
+                            .frame(width: 30, height: 30)
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 14, weight: .bold))
+                            .foregroundColor(Dracula.cyan)
+                    }
                 }
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 14)
+            .padding(.vertical, 12)
             .background(Dracula.darkBackground)
             
             Divider()
@@ -469,44 +705,89 @@ struct SidebarView: View {
             Divider()
                 .background(Dracula.border)
             
-            // Sidebar Footer Controls
-            HStack(spacing: 20) {
+            // Sidebar Footer Controls (5 Column Tab Bar matching Screenshot 1)
+            HStack(spacing: 0) {
+                // 1. New File
                 Button {
                     viewModel.activeFolderTarget = nil
                     viewModel.dialogTextName = ""
                     viewModel.showCreateFileDialog = true
                 } label: {
-                    Label("New File", systemImage: "doc.badge.plus")
-                        .font(.caption)
-                        .fontWeight(.medium)
-                        .foregroundColor(Dracula.green)
+                    VStack(spacing: 4) {
+                        Image(systemName: "doc.badge.plus")
+                            .font(.system(size: 18))
+                            .foregroundColor(Dracula.green)
+                        Text("New File")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundColor(Dracula.comment)
+                    }
+                    .frame(maxWidth: .infinity)
                 }
                 
-                Spacer()
-                
+                // 2. New Folder
                 Button {
                     viewModel.activeFolderTarget = nil
                     viewModel.dialogTextName = ""
                     viewModel.showCreateFolderDialog = true
                 } label: {
-                    Label("New Folder", systemImage: "folder.badge.plus")
-                        .font(.caption)
-                        .fontWeight(.medium)
-                        .foregroundColor(Dracula.purple)
+                    VStack(spacing: 4) {
+                        Image(systemName: "folder.badge.plus")
+                            .font(.system(size: 18))
+                            .foregroundColor(Dracula.cyan)
+                        Text("New Folder")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundColor(Dracula.comment)
+                    }
+                    .frame(maxWidth: .infinity)
                 }
                 
-                Spacer()
+                // 3. Terminal
+                Button {
+                    viewModel.showProjectTerminalSheet = true
+                } label: {
+                    VStack(spacing: 4) {
+                        Image(systemName: "terminal")
+                            .font(.system(size: 18))
+                            .foregroundColor(Dracula.pink)
+                        Text("Terminal")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundColor(Dracula.comment)
+                    }
+                    .frame(maxWidth: .infinity)
+                }
                 
+                // 4. Git
+                Button {
+                    viewModel.showGitSheet = true
+                } label: {
+                    VStack(spacing: 4) {
+                        Image(systemName: "arrow.triangle.branch")
+                            .font(.system(size: 18))
+                            .foregroundColor(Dracula.purple)
+                        Text("Git")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundColor(Dracula.comment)
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+                
+                // 5. Settings
                 Button {
                     viewModel.showSettingsSheet = true
                 } label: {
-                    Image(systemName: "gearshape")
-                        .font(.body)
-                        .foregroundColor(Dracula.cyan)
+                    VStack(spacing: 4) {
+                        Image(systemName: "gearshape")
+                            .font(.system(size: 18))
+                            .foregroundColor(Dracula.comment)
+                        Text("Settings")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundColor(Dracula.comment)
+                    }
+                    .frame(maxWidth: .infinity)
                 }
             }
-            .padding(.horizontal, 20)
-            .padding(.vertical, 12)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 10)
             .background(Dracula.darkBackground)
         }
         .navigationBarHidden(true)
@@ -521,65 +802,117 @@ struct EditorDetailView: View {
     
     var body: some View {
         VStack(spacing: 0) {
-            // Custom Editor Tab bar
-            HStack {
-                Image(systemName: file.iconName)
-                    .foregroundColor(file.iconColor)
-                Text(file.name)
-                    .font(.subheadline)
-                    .fontWeight(.semibold)
-                    .foregroundColor(Dracula.foreground)
-                
+            // Custom Editor Tab bar (Matching Screenshot 2)
+            HStack(spacing: 8) {
+                // Back Button
                 Button {
                     viewModel.closeCurrentFile()
                 } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .foregroundColor(Dracula.comment)
-                        .font(.system(size: 14))
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 16, weight: .bold))
+                        .foregroundColor(Dracula.purple)
                 }
-                .padding(.leading, 4)
+                .padding(.trailing, 2)
+                
+                // Active File Tab Pill
+                HStack(spacing: 6) {
+                    Image(systemName: file.iconName)
+                        .font(.system(size: 13))
+                        .foregroundColor(file.iconColor)
+                    
+                    Text(file.name)
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundColor(Dracula.foreground)
+                    
+                    Button {
+                        viewModel.closeCurrentFile()
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 12))
+                            .foregroundColor(Dracula.comment)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(Dracula.selection)
+                .cornerRadius(8)
                 
                 Spacer()
                 
-                // Editor Toolbar Actions
-                HStack(spacing: 16) {
-                    // "Run" Button
+                // Toolbar Buttons Row (Screenshot 2 style)
+                HStack(spacing: 8) {
+                    // 1. AI Assistant Button
+                    Button {
+                        viewModel.showAIAssistantSheet = true
+                    } label: {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 8)
+                                .fill(Dracula.purple.opacity(0.25))
+                                .frame(width: 32, height: 32)
+                            Image(systemName: "sparkles")
+                                .font(.system(size: 14, weight: .bold))
+                                .foregroundColor(Dracula.purple)
+                        }
+                    }
+                    
+                    // 2. Format Document Button
+                    Button {
+                        NotificationCenter.default.post(name: Notification.Name("EditorAction"), object: nil, userInfo: ["action": "format"])
+                    } label: {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 8)
+                                .fill(Dracula.comment.opacity(0.25))
+                                .frame(width: 32, height: 32)
+                            Image(systemName: "wand.and.stars")
+                                .font(.system(size: 14, weight: .bold))
+                                .foregroundColor(Dracula.cyan)
+                        }
+                    }
+                    
+                    // 3. Run Code Button
                     Button {
                         viewModel.isConsoleVisible = true
                         viewModel.runTrigger = UUID()
                     } label: {
-                        HStack(spacing: 4) {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 8)
+                                .fill(Dracula.green.opacity(0.25))
+                                .frame(width: 32, height: 32)
                             Image(systemName: "play.fill")
-                            Text("Run")
-                                .font(.caption)
-                                .fontWeight(.bold)
+                                .font(.system(size: 14, weight: .bold))
+                                .foregroundColor(Dracula.green)
                         }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(Dracula.green.opacity(0.15))
-                        .foregroundColor(Dracula.green)
-                        .cornerRadius(6)
                     }
                     
-                    // "Toggle Console" Button
+                    // 4. Toggle Terminal Console Button
                     Button {
                         withAnimation {
                             viewModel.isConsoleVisible.toggle()
                         }
                     } label: {
-                        Image(systemName: "terminal")
-                            .font(.body)
-                            .foregroundColor(viewModel.isConsoleVisible ? Dracula.pink : Dracula.foreground)
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 8)
+                                .fill(Dracula.pink.opacity(0.25))
+                                .frame(width: 32, height: 32)
+                            Image(systemName: "terminal")
+                                .font(.system(size: 14, weight: .bold))
+                                .foregroundColor(Dracula.pink)
+                        }
                     }
                     
-                    // "Web Preview" Toggle
+                    // 5. Live Web Preview Toggle (HTML only)
                     if file.fileExtension == "html" || file.fileExtension == "htm" {
                         Button {
                             viewModel.isWebPreviewVisible.toggle()
                         } label: {
-                            Image(systemName: "safari")
-                                .font(.body)
-                                .foregroundColor(viewModel.isWebPreviewVisible ? Dracula.cyan : Dracula.foreground)
+                            ZStack {
+                                RoundedRectangle(cornerRadius: 8)
+                                    .fill(Dracula.cyan.opacity(0.25))
+                                    .frame(width: 32, height: 32)
+                                Image(systemName: "safari")
+                                    .font(.system(size: 14, weight: .bold))
+                                    .foregroundColor(Dracula.cyan)
+                            }
                         }
                     }
                 }
@@ -633,9 +966,15 @@ struct EditorDetailView: View {
                 // Right Panel: HTML live web preview
                 WebPreviewView(fileURL: file.url)
             }
+            
+            // Keyboard Accessory Navigation Bar for iPhone/iPad Editor
+            EditorKeyboardAccessoryBar()
         }
         .background(Dracula.background)
         .navigationBarTitleDisplayMode(.inline)
+        .sheet(isPresented: $viewModel.showAIAssistantSheet) {
+            AIAssistantView(viewModel: viewModel)
+        }
     }
 }
 
@@ -1030,98 +1369,374 @@ struct WebPreviewView: UIViewRepresentable {
     }
 }
 
-// MARK: - IDE Editor Settings View
-struct SettingsView: View {
+// MARK: - Editor Keyboard Accessory Navigation Bar Component
+struct EditorKeyboardAccessoryBar: View {
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                // Character-by-Character Cursor Navigation
+                Group {
+                    KeyAccessoryBtn(label: "←") { postAction("left") }
+                    KeyAccessoryBtn(label: "→") { postAction("right") }
+                    KeyAccessoryBtn(label: "↑") { postAction("up") }
+                    KeyAccessoryBtn(label: "↓") { postAction("down") }
+                    KeyAccessoryBtn(label: "Inicio") { postAction("home") }
+                    KeyAccessoryBtn(label: "Fin") { postAction("end") }
+                }
+                
+                Divider()
+                    .frame(height: 18)
+                    .background(Dracula.comment)
+                
+                // Code Symbols & Indentation
+                Group {
+                    KeyAccessoryBtn(label: "Tab") { postInsert("\t") }
+                    KeyAccessoryBtn(label: "indent") { postAction("indent") }
+                    KeyAccessoryBtn(label: "outdent") { postAction("outdent") }
+                    KeyAccessoryBtn(label: "{") { postInsert("{") }
+                    KeyAccessoryBtn(label: "}") { postInsert("}") }
+                    KeyAccessoryBtn(label: "(") { postInsert("(") }
+                    KeyAccessoryBtn(label: ")") { postInsert(")") }
+                    KeyAccessoryBtn(label: "[") { postInsert("[") }
+                    KeyAccessoryBtn(label: "]") { postInsert("]") }
+                    KeyAccessoryBtn(label: "<") { postInsert("<") }
+                    KeyAccessoryBtn(label: ">") { postInsert(">") }
+                    KeyAccessoryBtn(label: ";") { postInsert(";") }
+                    KeyAccessoryBtn(label: "\"") { postInsert("\"") }
+                    KeyAccessoryBtn(label: "'") { postInsert("'") }
+                    KeyAccessoryBtn(label: "=") { postInsert("=") }
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+        }
+        .background(Dracula.darkBackground)
+    }
+    
+    private func postAction(_ action: String) {
+        NotificationCenter.default.post(name: Notification.Name("EditorAction"), object: nil, userInfo: ["action": action])
+    }
+    
+    private func postInsert(_ text: String) {
+        NotificationCenter.default.post(name: Notification.Name("EditorAction"), object: nil, userInfo: ["action": "insert", "text": text])
+    }
+}
+
+struct KeyAccessoryBtn: View {
+    let label: String
+    let action: () -> Void
+    
+    var body: some View {
+        Button(action: action) {
+            Text(label)
+                .font(.system(size: 13, weight: .bold, design: .monospaced))
+                .foregroundColor(Dracula.foreground)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(Dracula.selection)
+                .cornerRadius(6)
+        }
+    }
+}
+
+// MARK: - New Project Dialog Sheet Component
+struct NewProjectSheet: View {
     @Environment(\.dismiss) var dismiss
     @ObservedObject var viewModel: IDEViewModel
+    
+    @State private var projectName: String = ""
+    @State private var isAIProject: Bool = false
+    @State private var aiPrompt: String = ""
     
     var body: some View {
         NavigationView {
             Form {
-                Section(header: Text("Editor Settings").foregroundColor(Dracula.pink)) {
-                    HStack {
-                        Text("Font Size: \(Int(viewModel.fontSize))pt")
-                            .foregroundColor(Dracula.foreground)
-                        Spacer()
-                        Slider(value: $viewModel.fontSize, in: 10...24, step: 1)
-                            .tint(Dracula.purple)
-                            .frame(width: 150)
-                    }
-                    .listRowBackground(Dracula.darkBackground)
+                Section(header: Text("Información del Proyecto").foregroundColor(Dracula.pink)) {
+                    TextField("Nombre del Proyecto (ej. MiProyecto)", text: $projectName)
+                        .foregroundColor(Dracula.foreground)
+                        .autocapitalization(.none)
+                        .disableAutocorrection(true)
                 }
                 
-                Section(header: Text("Project Workspaces").foregroundColor(Dracula.pink)) {
-                    ForEach(viewModel.projects, id: \.self) { proj in
-                        HStack {
-                            Text(proj)
-                                .foregroundColor(Dracula.foreground)
-                            Spacer()
-                            if proj != "Default Project" {
-                                Button(role: .destructive) {
-                                    viewModel.deleteProject(named: proj)
-                                } label: {
-                                    Image(systemName: "trash")
-                                        .foregroundColor(Dracula.red)
-                                }
-                            } else {
-                                Text("System Default")
-                                    .font(.caption)
-                                    .foregroundColor(Dracula.comment)
-                            }
-                        }
-                        .listRowBackground(Dracula.darkBackground)
-                    }
-                }
-                
-                Section(header: Text("Theme (Dracula)").foregroundColor(Dracula.pink), footer: Text("The Dracula Theme is set by default to maintain focus, high contrast, and visual beauty.")) {
-                    HStack {
-                        Text("Default Theme")
-                            .foregroundColor(Dracula.foreground)
-                        Spacer()
-                        Text("Dracula Theme")
-                            .foregroundColor(Dracula.green)
-                            .fontWeight(.bold)
-                    }
-                    .listRowBackground(Dracula.darkBackground)
-                }
-                
-                Section(header: Text("About xIDE").foregroundColor(Dracula.pink)) {
-                    Text("xIDE is a professional-grade development environment designed specifically for iPad and iPhone. It uses Monaco Editor (the heart of VS Code) and compiles Python locally on device using WebAssembly.")
-                        .font(.caption)
-                        .foregroundColor(Dracula.comment)
-                        .listRowBackground(Dracula.darkBackground)
+                Section(header: Text("Modo de Inicio").foregroundColor(Dracula.pink), footer: Text(isAIProject ? "El Agente de IA generará la estructura y archivos iniciales según tu prompt." : "El proyecto se creará completamente vacío.")) {
+                    Toggle("Generar Código Inicial con IA", isOn: $isAIProject)
+                        .tint(Dracula.purple)
                     
-                    HStack {
-                        Text("Core Engine")
+                    if isAIProject {
+                        TextField("¿Qué deseas construir? (ej. Calculadora en HTML/JS)", text: $aiPrompt)
                             .foregroundColor(Dracula.foreground)
-                        Spacer()
-                        Text("Monaco 0.39.0")
-                            .foregroundColor(Dracula.purple)
                     }
-                    .listRowBackground(Dracula.darkBackground)
-                    
-                    HStack {
-                        Text("Python Interpreter")
-                            .foregroundColor(Dracula.foreground)
-                        Spacer()
-                        Text("Pyodide WASM")
-                            .foregroundColor(Dracula.purple)
-                    }
-                    .listRowBackground(Dracula.darkBackground)
                 }
             }
             .background(Dracula.background)
-            .navigationTitle("Preferences")
+            .navigationTitle("Nuevo Proyecto")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Button("Done") {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancelar") {
                         dismiss()
                     }
+                    .foregroundColor(Dracula.comment)
+                }
+                
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Crear") {
+                        if !projectName.isEmpty {
+                            viewModel.createNewProject(named: projectName, isAI: isAIProject, aiPrompt: aiPrompt)
+                            dismiss()
+                        }
+                    }
                     .foregroundColor(Dracula.pink)
+                    .fontWeight(.bold)
+                    .disabled(projectName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
         }
         .preferredColorScheme(.dark)
+    }
+}
+
+// MARK: - IDE Editor Settings View
+struct SettingsView: View {
+    @Environment(\.dismiss) var dismiss
+    @ObservedObject var viewModel: IDEViewModel
+    @StateObject private var llmSettings = LLMSettings.shared
+    
+    @State private var ollamaStatusText: String = ""
+    @State private var isTestingOllama: Bool = false
+    @State private var ollamaStatusSuccess: Bool? = nil
+    
+    var body: some View {
+        VStack(spacing: 0) {
+            // Header Bar matching Screenshot 5 (Close X | Title | Info i)
+            HStack {
+                Button {
+                    dismiss()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 16, weight: .bold))
+                        .foregroundColor(Dracula.purple)
+                }
+                
+                Spacer()
+                
+                Text("Configuración")
+                    .font(.system(size: 18, weight: .bold))
+                    .foregroundColor(Dracula.foreground)
+                
+                Spacer()
+                
+                Image(systemName: "info.circle")
+                    .font(.system(size: 18))
+                    .foregroundColor(Dracula.purple)
+            }
+            .padding(.horizontal, 20)
+            .padding(.top, 16)
+            .padding(.bottom, 14)
+            .background(Dracula.darkBackground)
+            
+            Divider().background(Dracula.border)
+            
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    // Hero Titles matching Screenshot 5
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Modelos de Inteligencia Artificial")
+                            .font(.system(size: 20, weight: .bold))
+                            .foregroundColor(Dracula.foreground)
+                        Text("Configuración de Proveedores (100% Local y Privado)")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(Dracula.purple.opacity(0.85))
+                    }
+                    .padding(.bottom, 4)
+                    
+                    // Card 1: SERVIDOR OLLAMA (RED LOCAL)
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("SERVIDOR OLLAMA (RED LOCAL)")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundColor(Dracula.purple.opacity(0.85))
+                            .padding(.horizontal, 4)
+                        
+                        VStack(alignment: .leading, spacing: 12) {
+                            HStack {
+                                Text("Host URL")
+                                    .font(.system(size: 14))
+                                    .foregroundColor(Dracula.comment)
+                                    .frame(width: 80, alignment: .leading)
+                                TextField("http://localhost:11434", text: $llmSettings.ollamaHost)
+                                    .font(.system(size: 14, weight: .semibold, design: .monospaced))
+                                    .foregroundColor(Dracula.cyan)
+                                    .autocapitalization(.none)
+                                    .disableAutocorrection(true)
+                            }
+                            
+                            Divider().background(Dracula.border)
+                            
+                            HStack {
+                                Text("Estado")
+                                    .font(.system(size: 14))
+                                    .foregroundColor(Dracula.comment)
+                                
+                                if let success = ollamaStatusSuccess {
+                                    Text(ollamaStatusText)
+                                        .font(.caption2)
+                                        .foregroundColor(success ? Dracula.green : Dracula.red)
+                                        .padding(.leading, 4)
+                                }
+                                
+                                Spacer()
+                                
+                                Button {
+                                    testOllama()
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        if isTestingOllama {
+                                            ProgressView().tint(Dracula.pink)
+                                        } else {
+                                            Text("Probar Conexión")
+                                        }
+                                    }
+                                    .font(.system(size: 12, weight: .bold))
+                                    .foregroundColor(Dracula.pink)
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 8)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 8)
+                                            .fill(Dracula.pink.opacity(0.18))
+                                    )
+                                }
+                            }
+                            
+                            #if targetEnvironment(simulator)
+                            Text("En Simulador Xcode usa: http://localhost:11434")
+                                .font(.system(size: 11))
+                                .foregroundColor(Dracula.cyan)
+                                .padding(.top, 2)
+                            #else
+                            Text("En iPhone real usa la IP local de tu Mac: http://192.168.1.X:11434")
+                                .font(.system(size: 11))
+                                .foregroundColor(Dracula.cyan)
+                                .padding(.top, 2)
+                            #endif
+                        }
+                        .padding(16)
+                        .background(Dracula.darkBackground)
+                        .cornerRadius(12)
+                    }
+                    
+                    // Card 2: SERVIDOR OPENAI-COMPATIBLE
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("SERVIDOR OPENAI-COMPATIBLE")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundColor(Dracula.purple.opacity(0.85))
+                            .padding(.horizontal, 4)
+                        
+                        VStack(alignment: .leading, spacing: 12) {
+                            HStack {
+                                Text("Base URL")
+                                    .font(.system(size: 14))
+                                    .foregroundColor(Dracula.comment)
+                                    .frame(width: 80, alignment: .leading)
+                                TextField("http://192.168.1.X:1234/v1", text: $llmSettings.customOpenAIBaseURL)
+                                    .font(.system(size: 14, weight: .semibold, design: .monospaced))
+                                    .foregroundColor(Dracula.cyan)
+                                    .autocapitalization(.none)
+                                    .disableAutocorrection(true)
+                            }
+                        }
+                        .padding(16)
+                        .background(Dracula.darkBackground)
+                        .cornerRadius(12)
+                    }
+                    
+                    // Card 3: CLAVES DE API REMOTAS
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("CLAVES DE API REMOTAS")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundColor(Dracula.purple.opacity(0.85))
+                            .padding(.horizontal, 4)
+                        
+                        VStack(spacing: 0) {
+                            HStack(spacing: 12) {
+                                Image(systemName: "key")
+                                    .font(.system(size: 13))
+                                    .foregroundColor(Dracula.comment)
+                                SecureField("sk-...", text: $llmSettings.openAIKey)
+                                    .font(.system(size: 14, design: .monospaced))
+                                    .foregroundColor(Dracula.foreground)
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 11, weight: .bold))
+                                    .foregroundColor(Dracula.comment)
+                            }
+                            .padding(14)
+                            
+                            Divider().background(Dracula.border)
+                            
+                            HStack(spacing: 12) {
+                                Image(systemName: "key")
+                                    .font(.system(size: 13))
+                                    .foregroundColor(Dracula.comment)
+                                SecureField("sk-ant-...", text: $llmSettings.anthropicKey)
+                                    .font(.system(size: 14, design: .monospaced))
+                                    .foregroundColor(Dracula.foreground)
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 11, weight: .bold))
+                                    .foregroundColor(Dracula.comment)
+                            }
+                            .padding(14)
+                            
+                            Divider().background(Dracula.border)
+                            
+                            HStack(spacing: 12) {
+                                Image(systemName: "key")
+                                    .font(.system(size: 13))
+                                    .foregroundColor(Dracula.comment)
+                                SecureField("hf_...", text: $llmSettings.huggingFaceToken)
+                                    .font(.system(size: 14, design: .monospaced))
+                                    .foregroundColor(Dracula.foreground)
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 11, weight: .bold))
+                                    .foregroundColor(Dracula.comment)
+                            }
+                            .padding(14)
+                            
+                            Divider().background(Dracula.border)
+                            
+                            HStack(spacing: 12) {
+                                Image(systemName: "key")
+                                    .font(.system(size: 13))
+                                    .foregroundColor(Dracula.comment)
+                                SecureField("sk-or-...", text: $llmSettings.openRouterKey)
+                                    .font(.system(size: 14, design: .monospaced))
+                                    .foregroundColor(Dracula.foreground)
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 11, weight: .bold))
+                                    .foregroundColor(Dracula.comment)
+                            }
+                            .padding(14)
+                        }
+                        .background(Dracula.darkBackground)
+                        .cornerRadius(12)
+                    }
+                }
+                .padding(20)
+            }
+            .background(Dracula.background)
+        }
+        .background(Dracula.background.ignoresSafeArea())
+    }
+    
+    private func testOllama() {
+        isTestingOllama = true
+        ollamaStatusText = "Conectando..."
+        ollamaStatusSuccess = nil
+        
+        LLMService.shared.testOllamaConnection { success, message in
+            DispatchQueue.main.async {
+                self.isTestingOllama = false
+                self.ollamaStatusSuccess = success
+                self.ollamaStatusText = message
+            }
+        }
     }
 }

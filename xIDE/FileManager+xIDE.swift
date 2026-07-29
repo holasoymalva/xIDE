@@ -24,10 +24,13 @@ extension FileManager {
             try? createDirectory(at: baseDir, withIntermediateDirectories: true, attributes: nil)
         }
         
-        // If no projects exist, create the "Default Project"
+        // Check if initial default sandbox project has been created on first launch
+        let hasCreatedSandbox = UserDefaults.standard.bool(forKey: "hasCreatedDefaultSandbox")
         let currentProjects = listProjects()
-        if currentProjects.isEmpty {
-            createProject(named: "Default Project")
+        
+        if !hasCreatedSandbox && currentProjects.isEmpty {
+            createProject(named: "Default Project", createStarterFiles: true)
+            UserDefaults.standard.set(true, forKey: "hasCreatedDefaultSandbox")
         }
     }
     
@@ -48,14 +51,16 @@ extension FileManager {
         return projectNames.sorted()
     }
     
-    // Create a new project and initialize it with starter files
-    func createProject(named name: String) {
+    // Create a new project (empty by default for user-created projects)
+    func createProject(named name: String, createStarterFiles: Bool = false) {
         let targetURL = projectURL(named: name)
         var isDir: ObjCBool = false
         
         if !fileExists(atPath: targetURL.path, isDirectory: &isDir) {
             try? createDirectory(at: targetURL, withIntermediateDirectories: true, attributes: nil)
-            createDefaultWorkspaceTemplates(at: targetURL)
+            if createStarterFiles {
+                createDefaultWorkspaceTemplates(at: targetURL)
+            }
         }
     }
     
@@ -65,7 +70,7 @@ extension FileManager {
         try? removeItem(at: targetURL)
     }
     
-    // Create default templates inside a project folder to make it immediately useful
+    // Create default templates inside a project folder for initial sandbox
     private func createDefaultWorkspaceTemplates(at url: URL) {
         // 1. Python file
         let pythonCode = """
@@ -182,18 +187,7 @@ console.log("xIDE preview loaded successfully!");
 """
         try? jsCode.write(to: url.appendingPathComponent("script.js"), atomically: true, encoding: .utf8)
         
-        // 5. Java file
-        let javaCode = """
-// Java template
-public class Hello {
-    public static void main(String[] args) {
-        System.out.println("Hello, World from xIDE!");
-    }
-}
-"""
-        try? javaCode.write(to: url.appendingPathComponent("Hello.java"), atomically: true, encoding: .utf8)
-        
-        // 6. Subdirectory for structure
+        // 5. Subdirectory for structure
         let libFolder = url.appendingPathComponent("utils", isDirectory: true)
         try? createDirectory(at: libFolder, withIntermediateDirectories: true, attributes: nil)
         
