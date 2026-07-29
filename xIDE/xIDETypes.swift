@@ -54,16 +54,12 @@ struct FileItem: Identifiable, Hashable {
             return "chevron.left.forwardslash.chevron.right"
         case "css":
             return "number"
-        case "js", "ts":
+        case "js", "ts", "json", "yaml", "yml":
             return "curlybraces"
         case "py":
             return "doc.text.fill"
-        case "java", "class":
-            return "cup.and.saucer.fill"
-        case "json", "yaml", "yml":
-            return "doc.text.image"
         case "md", "txt":
-            return "doc.plaintext.fill"
+            return "paragraphsign"
         case "png", "jpg", "jpeg", "gif", "svg":
             return "photo.fill"
         default:
@@ -84,14 +80,12 @@ struct FileItem: Identifiable, Hashable {
             return Dracula.cyan
         case "js", "ts":
             return Dracula.yellow
-        case "py":
-            return Dracula.green
-        case "java":
-            return Dracula.orange
         case "json", "yaml", "yml":
             return Dracula.purple
+        case "py":
+            return Dracula.green
         case "md", "txt":
-            return Dracula.foreground
+            return Dracula.cyan
         case "png", "jpg", "jpeg", "gif", "svg":
             return Dracula.cyan
         default:

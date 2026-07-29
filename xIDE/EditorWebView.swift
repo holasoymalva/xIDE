@@ -147,7 +147,8 @@ struct EditorWebView: UIViewRepresentable {
     private func executeCode(in webView: WKWebView, context: Context) {
         guard let fileURL = fileURL else { return }
         let ext = fileURL.pathExtension.lowercased()
-        let escapedContent = content
+        let cleanContent = content.sanitizingCodeContent()
+        let escapedContent = cleanContent
             .replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "\"", with: "\\\"")
             .replacingOccurrences(of: "\n", with: "\\n")
@@ -158,9 +159,7 @@ struct EditorWebView: UIViewRepresentable {
         case "js":
             jsCommand = "window.runJavascriptCode(\"\(escapedContent)\")"
         case "py":
-            jsCommand = "window.runPythonCode(\"\(escapedContent)\").catch(function(err){ sendMessageToNative({type: 'consoleError', message: 'Execution Error: ' + err.message}); });"
-        case "java":
-            jsCommand = "window.runJavaCode()"
+            jsCommand = "window.runPythonCode(\"\(escapedContent)\").catch(function(err){ sendMessageToNative({type: 'consoleError', message: 'Python Execution Error: ' + (err.message || err)}); });"
         default:
             // For HTML/Web files we trigger a live web preview
             NotificationCenter.default.post(name: Notification.Name("ShowWebPreview"), object: nil)
@@ -265,10 +264,39 @@ struct EditorWebView: UIViewRepresentable {
             webView?.evaluateJavaScript(js, completionHandler: nil)
         }
         
+        // Listen for Keyboard Navigation Action notifications from iPhone toolbar
+        @objc func handleEditorAction(_ notification: Notification) {
+            guard let action = notification.userInfo?["action"] as? String else { return }
+            var js = ""
+            switch action {
+            case "left": js = "window.moveCursorLeft();"
+            case "right": js = "window.moveCursorRight();"
+            case "up": js = "window.moveCursorUp();"
+            case "down": js = "window.moveCursorDown();"
+            case "home": js = "window.moveCursorToLineStart();"
+            case "end": js = "window.moveCursorToLineEnd();"
+            case "indent": js = "window.indentCode();"
+            case "outdent": js = "window.outdentCode();"
+            case "format": js = "window.formatDocument();"
+            case "insert":
+                if let text = notification.userInfo?["text"] as? String {
+                    let escapedText = text.replacingOccurrences(of: "\"", with: "\\\"")
+                    js = "window.insertTextAtCursor(\"\(escapedText)\");"
+                }
+            default: break
+            }
+            if !js.isEmpty {
+                webView?.evaluateJavaScript(js, completionHandler: nil)
+            }
+        }
+        
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-            // Subscribe to terminal command notifications
+            // Subscribe to terminal and editor action notifications
             NotificationCenter.default.removeObserver(self, name: Notification.Name("EvaluateTerminalCommand"), object: nil)
             NotificationCenter.default.addObserver(self, selector: #selector(handleTerminalCommand(_:)), name: Notification.Name("EvaluateTerminalCommand"), object: nil)
+            
+            NotificationCenter.default.removeObserver(self, name: Notification.Name("EditorAction"), object: nil)
+            NotificationCenter.default.addObserver(self, selector: #selector(handleEditorAction(_:)), name: Notification.Name("EditorAction"), object: nil)
         }
     }
 }

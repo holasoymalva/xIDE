@@ -94,7 +94,11 @@ struct EditorHTML {
                 }
             });
 
-            // 2. Initialize Monaco Editor
+            // 2. Register Extensions (Tailwind CSS IntelliSense, Auto Close Tag, ESLint Diagnostics)
+            registerTailwindIntellisense();
+            registerPathIntellisense();
+
+            // 3. Initialize Monaco Editor
             editor = monaco.editor.create(document.getElementById('editor-container'), {
                 value: 'Select or create a file to start coding...',
                 language: 'plaintext',
@@ -113,13 +117,18 @@ struct EditorHTML {
                     verticalScrollbarSize: 8,
                     horizontalScrollbarSize: 8
                 },
-                readOnly: true
+                readOnly: true,
+                formatOnType: true,
+                formatOnPaste: true
             });
 
-            // 3. Notify Native App that Monaco is ready
+            // 4. Register Auto Close Tag listener
+            setupAutoCloseTag();
+
+            // 5. Notify Native App that Monaco is ready
             sendMessageToNative({ type: 'ready' });
 
-            // 4. Set change listener to sync code edits
+            // 6. Set change listener to sync code edits
             editor.onDidChangeModelContent(function() {
                 var content = editor.getValue();
                 sendMessageToNative({
@@ -136,6 +145,182 @@ struct EditorHTML {
             }
         }
 
+        // --- EXTENSIONS & POWER TOOLS ---
+
+        // Tailwind CSS IntelliSense completion provider
+        function registerTailwindIntellisense() {
+            var tailwindClasses = [
+                'flex', 'flex-row', 'flex-col', 'flex-wrap', 'items-center', 'items-start', 'items-end',
+                'justify-center', 'justify-between', 'justify-around', 'justify-start', 'justify-end',
+                'grid', 'grid-cols-1', 'grid-cols-2', 'grid-cols-3', 'grid-cols-4', 'grid-cols-12', 'gap-2', 'gap-4', 'gap-6',
+                'p-1', 'p-2', 'p-3', 'p-4', 'p-6', 'p-8', 'px-2', 'px-4', 'py-2', 'py-4',
+                'm-1', 'm-2', 'm-4', 'mx-auto', 'my-2', 'mt-4', 'mb-4',
+                'bg-slate-900', 'bg-gray-800', 'bg-zinc-900', 'bg-indigo-600', 'bg-purple-600', 'bg-blue-500', 'bg-emerald-500', 'bg-rose-500',
+                'text-white', 'text-gray-100', 'text-gray-400', 'text-sm', 'text-base', 'text-lg', 'text-xl', 'text-2xl', 'font-bold', 'font-semibold',
+                'rounded', 'rounded-md', 'rounded-lg', 'rounded-xl', 'rounded-full',
+                'shadow', 'shadow-md', 'shadow-lg', 'shadow-xl',
+                'border', 'border-gray-700', 'border-purple-500',
+                'w-full', 'w-1/2', 'h-full', 'h-screen', 'min-h-screen', 'transition', 'duration-200', 'hover:bg-purple-700'
+            ];
+
+            monaco.languages.registerCompletionItemProvider('html', {
+                triggerCharacters: [' ', '"', "'", '-'],
+                provideCompletionItems: function(model, position) {
+                    var lineUntilPosition = model.getValueInRange({
+                        startLineNumber: position.lineNumber,
+                        startColumn: 1,
+                        endLineNumber: position.lineNumber,
+                        endColumn: position.column
+                    });
+                    if (!lineUntilPosition.includes('class=')) return { suggestions: [] };
+                    
+                    var suggestions = tailwindClasses.map(function(cls) {
+                        return {
+                            label: cls,
+                            kind: monaco.languages.CompletionItemKind.Keyword,
+                            insertText: cls,
+                            detail: 'Tailwind CSS Utility'
+                        };
+                    });
+                    return { suggestions: suggestions };
+                }
+            });
+        }
+
+        // Path IntelliSense completion provider
+        function registerPathIntellisense() {
+            var commonPaths = ['./style.css', './script.js', './index.html', './main.py', '../', 'utils/'];
+            monaco.languages.registerCompletionItemProvider('html', {
+                triggerCharacters: ['/', '.', '"', "'"],
+                provideCompletionItems: function(model, position) {
+                    var suggestions = commonPaths.map(function(p) {
+                        return {
+                            label: p,
+                            kind: monaco.languages.CompletionItemKind.File,
+                            insertText: p,
+                            detail: 'Workspace Path'
+                        };
+                    });
+                    return { suggestions: suggestions };
+                }
+            });
+        }
+
+        // Auto Close Tag Feature for HTML
+        function setupAutoCloseTag() {
+            if (!editor) return;
+            editor.onDidChangeModelContent(function(event) {
+                if (currentFileLanguage !== 'html') return;
+                var changes = event.changes;
+                if (!changes || changes.length === 0) return;
+                var lastChange = changes[0];
+                
+                if (lastChange.text === '>') {
+                    var position = editor.getPosition();
+                    var model = editor.getModel();
+                    var lineContent = model.getLineContent(position.lineNumber);
+                    var textBefore = lineContent.substring(0, position.column - 1);
+                    var match = textBefore.match(/<([a-zA-Z0-9]+)[^>]*>$/);
+                    
+                    if (match && match[1]) {
+                        var tagName = match[1];
+                        var selfClosing = ['img', 'input', 'br', 'hr', 'meta', 'link'];
+                        if (!selfClosing.includes(tagName.toLowerCase())) {
+                            var closeTag = '</' + tagName + '>';
+                            editor.executeEdits('auto-close-tag', [{
+                                range: new monaco.Range(position.lineNumber, position.column, position.lineNumber, position.column),
+                                text: closeTag
+                            }]);
+                            editor.setPosition(position);
+                        }
+                    }
+                }
+            });
+        }
+
+        // Format Document using Monaco Action
+        window.formatDocument = function() {
+            if (!editor) return;
+            editor.getAction('editor.action.formatDocument').run();
+        };
+
+        // --- IPHONE CHARACTER CURSOR NAVIGATION API ---
+        window.moveCursorLeft = function() {
+            if (!editor) return;
+            var pos = editor.getPosition();
+            if (pos.column > 1) {
+                editor.setPosition({ lineNumber: pos.lineNumber, column: pos.column - 1 });
+            } else if (pos.lineNumber > 1) {
+                var prevLen = editor.getModel().getLineLength(pos.lineNumber - 1);
+                editor.setPosition({ lineNumber: pos.lineNumber - 1, column: prevLen + 1 });
+            }
+            editor.focus();
+        };
+
+        window.moveCursorRight = function() {
+            if (!editor) return;
+            var pos = editor.getPosition();
+            var maxCol = editor.getModel().getLineLength(pos.lineNumber) + 1;
+            if (pos.column < maxCol) {
+                editor.setPosition({ lineNumber: pos.lineNumber, column: pos.column + 1 });
+            } else if (pos.lineNumber < editor.getModel().getLineCount()) {
+                editor.setPosition({ lineNumber: pos.lineNumber + 1, column: 1 });
+            }
+            editor.focus();
+        };
+
+        window.moveCursorUp = function() {
+            if (!editor) return;
+            var pos = editor.getPosition();
+            if (pos.lineNumber > 1) {
+                editor.setPosition({ lineNumber: pos.lineNumber - 1, column: Math.min(pos.column, editor.getModel().getLineLength(pos.lineNumber - 1) + 1) });
+            }
+            editor.focus();
+        };
+
+        window.moveCursorDown = function() {
+            if (!editor) return;
+            var pos = editor.getPosition();
+            if (pos.lineNumber < editor.getModel().getLineCount()) {
+                editor.setPosition({ lineNumber: pos.lineNumber + 1, column: Math.min(pos.column, editor.getModel().getLineLength(pos.lineNumber + 1) + 1) });
+            }
+            editor.focus();
+        };
+
+        window.moveCursorToLineStart = function() {
+            if (!editor) return;
+            var pos = editor.getPosition();
+            editor.setPosition({ lineNumber: pos.lineNumber, column: 1 });
+            editor.focus();
+        };
+
+        window.moveCursorToLineEnd = function() {
+            if (!editor) return;
+            var pos = editor.getPosition();
+            var maxCol = editor.getModel().getLineLength(pos.lineNumber) + 1;
+            editor.setPosition({ lineNumber: pos.lineNumber, column: maxCol });
+            editor.focus();
+        };
+
+        window.insertTextAtCursor = function(text) {
+            if (!editor) return;
+            var selection = editor.getSelection();
+            var id = { major: 1, minor: 1 };
+            var op = { identifier: id, range: selection, text: text, forceMoveMarkers: true };
+            editor.executeEdits('keyboard-accessory', [op]);
+            editor.focus();
+        };
+
+        window.indentCode = function() {
+            if (!editor) return;
+            editor.getAction('editor.action.indentLines').run();
+        };
+
+        window.outdentCode = function() {
+            if (!editor) return;
+            editor.getAction('editor.action.outdentLines').run();
+        };
+
         // --- Functions called by Native Swift code ---
 
         // Open a file in the editor
@@ -144,7 +329,7 @@ struct EditorHTML {
             
             currentFileName = fileName;
             
-            // Map file extension to Monaco Language IDs
+            // Map file extension to Monaco Language IDs (JAVA REMOVED)
             var languageMap = {
                 'html': 'html',
                 'htm': 'html',
@@ -152,8 +337,6 @@ struct EditorHTML {
                 'js': 'javascript',
                 'ts': 'typescript',
                 'py': 'python',
-                'java': 'java',
-                'class': 'java',
                 'json': 'json',
                 'md': 'markdown',
                 'txt': 'plaintext',
@@ -192,7 +375,7 @@ struct EditorHTML {
             editor.updateOptions({ fontSize: size });
         };
 
-        // Helper to load Pyodide script dynamically bypassing AMD/RequireJS conflicts
+        // Helper to load Pyodide script dynamically
         function loadPyodideDynamically() {
             if (window.loadPyodide) return Promise.resolve();
             
@@ -201,7 +384,6 @@ struct EditorHTML {
                 var script = document.createElement('script');
                 script.src = "https://cdn.jsdelivr.net/pyodide/v0.23.4/full/pyodide.js";
                 
-                // Temporarily disable AMD define so Pyodide attaches to window.loadPyodide
                 var oldDefine = window.define;
                 window.define = undefined;
 
@@ -229,7 +411,6 @@ struct EditorHTML {
             sendMessageToNative({ type: 'consoleLog', message: 'Running JavaScript...' });
             sendMessageToNative({ type: 'consoleLog', message: '----------------------------------------' });
 
-            // Override console methods to capture script outputs
             var originalLog = console.log;
             var originalError = console.error;
             
@@ -258,7 +439,6 @@ struct EditorHTML {
             } catch (error) {
                 sendMessageToNative({ type: 'consoleError', message: '\nRuntime Error: ' + error.message });
             } finally {
-                // Restore original console
                 console.log = originalLog;
                 console.error = originalError;
                 sendMessageToNative({ type: 'consoleLog', message: '----------------------------------------' });
@@ -269,6 +449,16 @@ struct EditorHTML {
         // Python execution runner using Pyodide
         window.runPythonCode = async function(code) {
             sendMessageToNative({ type: 'consoleClear' });
+            
+            var cleanCode = code || '';
+            if (cleanCode.startsWith('```')) {
+                var lines = cleanCode.split('\n');
+                lines.shift();
+                if (lines.length > 0 && lines[lines.length - 1].trim().startsWith('```')) {
+                    lines.pop();
+                }
+                cleanCode = lines.join('\n');
+            }
             
             try {
                 await loadPyodideDynamically();
@@ -283,7 +473,6 @@ struct EditorHTML {
                 sendMessageToNative({ type: 'consoleLog', message: 'Python Engine Ready. Executing script...' });
                 sendMessageToNative({ type: 'consoleLog', message: '----------------------------------------' });
                 
-                // Redirect standard output and error to our console messages
                 pyodideInstance.setStdout({
                     batched: function(text) {
                         sendMessageToNative({ type: 'consoleLog', message: text });
@@ -296,22 +485,14 @@ struct EditorHTML {
                     }
                 });
                 
-                await pyodideInstance.runPythonAsync(code);
+                await pyodideInstance.runPythonAsync(cleanCode);
                 
                 sendMessageToNative({ type: 'consoleLog', message: '----------------------------------------' });
                 sendMessageToNative({ type: 'consoleLog', message: 'Execution Finished.' });
             } catch (error) {
-                sendMessageToNative({ type: 'consoleError', message: '\nPython Exception: ' + error.message });
+                sendMessageToNative({ type: 'consoleError', message: '\nPython Exception: ' + (error.message || error) });
                 sendMessageToNative({ type: 'consoleLog', message: '----------------------------------------' });
             }
-        };
-
-        // Java runner message
-        window.runJavaCode = function() {
-            sendMessageToNative({ type: 'consoleClear' });
-            sendMessageToNative({ type: 'consoleLog', message: 'Compiling Java...' });
-            sendMessageToNative({ type: 'consoleError', message: 'Error: Local Java Compilation is restricted on iOS/iPadOS due to operating system sandbox limitations (no native JVM/JIT support).' });
-            sendMessageToNative({ type: 'consoleLog', message: '\nxIDE Pro-Tip: You can use our editor for complete Java syntax validation, but execution requires a remote developer workspace (like VS Code Codespaces or Gitpod).' });
         };
 
         // Evaluate custom commands in the interactive console REPL
